@@ -548,72 +548,106 @@ class DSGVOScanner:
     def check_privacy_policy(self):
         """Datenschutzerklaerung: Existenz und Pflichtinhalte."""
         paths = [
-            "/datenschutz", "/datenschutzerklaerung", "/privacy",
-            "/privacy-policy", "/datenschutzhinweise", "/data-privacy",
+            "/datenschutz", "/datenschutz/",
+            "/datenschutzerklaerung", "/datenschutzerklaerung/",
             "/datenschutz.html", "/datenschutzerklaerung.html",
+            "/datenschutzhinweise", "/kontakt/datenschutzerklaerung",
+            "/privacy", "/privacy-policy", "/data-privacy", "/data-protection",
         ]
 
-        html_lower = self._html_raw.lower() if self._html_raw else ""
+        base = self._final_url or self.input_url
+        base_host = urlparse(base).netloc.lower().removeprefix("www.")
+        html_raw = self._html_raw or ""
 
-        # Schritt 1: Link in der Seite suchen
+        # Schritt 1: Echte href-Links im HTML der Startseite priorisiert sammeln
+        same_host_primary = []
+        same_host_secondary = []
+        seen = set()
+
+        skip_prefixes = ("#", "mailto:", "tel:", "javascript:", "data:")
+        skip_exts = (".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".xml", ".json")
+
+        for match in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', html_raw, re.IGNORECASE):
+            raw_href = match.group(1).strip()
+            if not raw_href:
+                continue
+            href_low = raw_href.lower()
+            if href_low.startswith(skip_prefixes):
+                continue
+            if any(href_low.split("?", 1)[0].endswith(ext) for ext in skip_exts):
+                continue
+
+            is_primary = ("datenschutz" in href_low or "dsgvo" in href_low)
+            is_secondary = ("privacy" in href_low or "data-protection" in href_low or "data_protection" in href_low)
+            if not (is_primary or is_secondary):
+                continue
+
+            resolved = urljoin(base, raw_href)
+            parsed = urlparse(resolved)
+            if parsed.scheme not in ("http", "https"):
+                continue
+            cand_host = parsed.netloc.lower().removeprefix("www.")
+            if cand_host != base_host:
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if is_primary:
+                same_host_primary.append(resolved)
+            else:
+                same_host_secondary.append(resolved)
+
+        href_candidates = same_host_primary + same_host_secondary
+        path_candidates = []
+        for p_item in paths:
+            u = urljoin(base, p_item)
+            if u not in seen:
+                seen.add(u)
+                path_candidates.append(u)
+
         dse_url = None
-        for p in paths:
-            if p in html_lower or p.replace("/", "") in html_lower:
-                dse_url = urljoin(self._final_url or self.input_url, p)
-                break
+        dse_response = None
+        first_failed_href = None
 
-        # Auch explizite Links suchen
-        if not dse_url:
-            link_patterns = [
-                r'href=["\']([^"\']*datenschutz[^"\']*)["\']',
-                r'href=["\']([^"\']*privacy[^"\']*)["\']',
-            ]
-            for pattern in link_patterns:
-                match = re.search(pattern, html_lower)
-                if match:
-                    found = match.group(1)
-                    dse_url = urljoin(self._final_url or self.input_url, found)
+        # Erst echte href-Links live pruefen, danach Standardpfade
+        for cand_url in href_candidates + path_candidates:
+            try:
+                r = self.session.get(cand_url, timeout=8)
+                if r.status_code == 200 and len(r.text) >= 800:
+                    dse_url = r.url or cand_url
+                    dse_response = r
                     break
+                if cand_url in href_candidates and first_failed_href is None:
+                    first_failed_href = cand_url
+            except Exception:
+                if cand_url in href_candidates and first_failed_href is None:
+                    first_failed_href = cand_url
+                continue
 
-        if not dse_url:
-            # Trotzdem alle Pfade direkt testen
-            base = self._final_url or self.input_url
-            for p in paths:
-                try:
-                    test_url = urljoin(base, p)
-                    r = self.session.get(test_url, timeout=8)
-                    if r.status_code == 200 and len(r.text) > 800:
-                        dse_url = test_url
-                        break
-                except Exception:
-                    continue
-
-        if not dse_url:
-            self._add_check(CheckResult(
-                key="privacy_policy", status="FAIL",
-                title="Datenschutzerklaerung",
-                detail="Keine Datenschutzerklaerung gefunden.",
-                penalty=40,
-                rechtsgrundlage="Art. 13/14 DSGVO",
-                empfehlung="Datenschutzerklaerung erstellen und verlinken."
-            ))
-            return
-
-        # Schritt 2: DSE abrufen und Pflichtinhalte pruefen
-        try:
-            r = self.session.get(dse_url, timeout=10)
-            if r.status_code != 200 or len(r.text) < 800:
+        if not dse_url or dse_response is None:
+            if first_failed_href:
                 self._add_check(CheckResult(
                     key="privacy_policy", status="FAIL",
                     title="Datenschutzerklaerung",
-                    detail=f"Seite unter {dse_url} nicht abrufbar oder zu kurz.",
+                    detail=f"Seite unter {first_failed_href} nicht abrufbar oder zu kurz.",
                     penalty=35,
                     rechtsgrundlage="Art. 13/14 DSGVO",
                     empfehlung="Datenschutzerklaerung muss mindestens alle Pflichtangaben enthalten."
                 ))
-                return
+            else:
+                self._add_check(CheckResult(
+                    key="privacy_policy", status="FAIL",
+                    title="Datenschutzerklaerung",
+                    detail="Keine Datenschutzerklaerung gefunden.",
+                    penalty=40,
+                    rechtsgrundlage="Art. 13/14 DSGVO",
+                    empfehlung="Datenschutzerklaerung erstellen und verlinken."
+                ))
+            return
 
-            dse_text = r.text.lower()
+        # Schritt 2: Pflichtinhalte der abgerufenen DSE pruefen
+        try:
+            dse_text = dse_response.text.lower()
             found_terms = {}
             missing_terms = {}
 
